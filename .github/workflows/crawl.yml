@@ -1,4 +1,4 @@
-                            # MFT - 自動巡回ワークフロー
+# MFT - 自動巡回ワークフロー
 # 1時間ごとにURLを巡回し、更新を検出してGitHub Pagesにデプロイ
 
 name: Crawl and Deploy
@@ -7,10 +7,10 @@ on:
   # 1時間ごとにスケジュール実行
   schedule:
     - cron: '0 * * * *'  # 毎時0分に実行
-  
+
   # 手動実行も可能
   workflow_dispatch:
-  
+
   # プッシュ時にも実行（初期設定のため）
   push:
     branches:
@@ -20,11 +20,15 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  actions: read
 
 jobs:
   crawl:
     runs-on: ubuntu-latest
-    
+    outputs:
+      pages-artifact-name: github-pages-${{ github.run_attempt }}
+      pages-artifact-id: ${{ steps.pages-artifact.outputs.artifact_id }}
+
     steps:
       - name: リポジトリをチェックアウト
         uses: actions/checkout@v4
@@ -63,29 +67,47 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: この巡回で生成した Pages アーティファクトをアップロード
+        id: pages-artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: './docs'
+
   # GitHub Pages へのデプロイ
   deploy:
     needs: crawl
     runs-on: ubuntu-latest
-    
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: リポジトリをチェックアウト
-        uses: actions/checkout@v4
-        with:
-          ref: main  # 最新のコミットを取得
+      - name: Pages アーティファクトの反映を待つ
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.crawl.outputs.pages-artifact-name }}
+          ARTIFACT_ID: ${{ needs.crawl.outputs.pages-artifact-id }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::Pages artifact ID is missing"; exit 1; }
+          for attempt in {1..12}; do
+            if artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" \
+               --jq 'select(.expired == false) | .name') && \
+               [[ "$artifact" == "$ARTIFACT_NAME" ]]; then
+              echo "Pages artifact $ARTIFACT_ID is visible."
+              exit 0
+            fi
+            if (( attempt < 12 )); then sleep 5; fi
+          done
+          echo "::error::Pages artifact $ARTIFACT_ID is not visible after 12 checks"
+          exit 1
 
       - name: Pages の設定
         uses: actions/configure-pages@v4
 
-      - name: アーティファクトをアップロード
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: './docs'
-
       - name: GitHub Pages にデプロイ
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.crawl.outputs.pages-artifact-name }}
